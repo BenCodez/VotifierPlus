@@ -58,9 +58,9 @@ def paper(server):
             if level == "INFO":
                 for _ in range(2):
                     server.submit("Rejected", "temporary-wrong-token", reject=True)
-                with socket.create_connection((server.host, server.port), timeout=5) as sock:
-                    if sock.recv(1):
-                        raise AssertionError("Throttle did not suppress the greeting")
+                # The greeting precedes the per-client decision. A correctly
+                # signed vote must get no OK and must not reach the event probe.
+                server.submit("WhileBlocked", server.token, reject=True)
                 wait(server.process, lambda: "Votifier throttling" in server.log.read_text(errors="replace"),
                      "configured throttle")
                 time.sleep(3.5)
