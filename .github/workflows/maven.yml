@@ -23,6 +23,41 @@ jobs:
       - name: Build with Maven
         run: mvn -B -f VotifierPlus/pom.xml package
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: votifierplus
+          path: VotifierPlus/target/VotifierPlus.jar
+          if-no-files-found: error
+          retention-days: 1
+
+  live:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [paper, folia, velocity, bungee]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: votifierplus
+          path: ${{ runner.temp }}/live/plugins
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Test live vote delivery
+        working-directory: ${{ runner.temp }}/live
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+        run: |
+          sha256sum plugins/VotifierPlus.jar
+          python3 -u "$GITHUB_WORKSPACE/.github/tests/live.py" "${{ matrix.platform }}"
+
   dependency-submission:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
