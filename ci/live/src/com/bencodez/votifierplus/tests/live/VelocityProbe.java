@@ -9,6 +9,7 @@ import com.vexsoftware.votifier.velocity.event.VotifierEvent;
 
 public final class VelocityProbe {
 	private final ProxyServer proxy;
+	private volatile long warmHeap;
 
 	@Inject
 	public VelocityProbe(ProxyServer proxy) {
@@ -27,6 +28,20 @@ public final class VelocityProbe {
 			return;
 		}
 		if ("Warm".equals(user) || user.startsWith("Cycle")) {
+			if ("Warm".equals(user) || "Cycle9".equals(user)) {
+				// Compare like-for-like retained heap on this disposable JVM only.
+				System.gc();
+				Runtime runtime = Runtime.getRuntime();
+				long used = runtime.totalMemory() - runtime.freeMemory();
+				if ("Warm".equals(user)) {
+					warmHeap = used;
+				} else {
+					System.out.println("CI heap delta after ten reloads: " + (used - warmHeap));
+					if (warmHeap == 0 || used - warmHeap > 32L * 1024 * 1024) {
+						throw new IllegalStateException("Reload heap growth exceeded 32 MiB");
+					}
+				}
+			}
 			int receivers = 0;
 			int workers = 0;
 			for (Thread thread : Thread.getAllStackTraces().keySet()) {
