@@ -1,0 +1,136 @@
+"""Upgrade, listener settings and multi-server delivery on the existing live jobs."""
+import hashlib
+import shutil
+import socket
+import time
+from zipfile import ZipFile
+
+from prepare import download, prepare
+from server import PLUGINS, Server, wait
+
+
+def backend(parent, name, index, version="26.4.1"):
+    root = parent.root / name
+    root.mkdir()
+    prepare(root, "paper", version)
+    with (root / "server.properties").open("a") as props:
+        print(f"server-port={25566 + index}", file=props)
+    server = Server(root, "paper", 18200 + index)
+    server.configure()
+    return server
+
+
+def upgrade(parent):
+    server = backend(parent, "previous", 0, "1.21.8")
+    jar = server.plugins / "VotifierPlus.jar"
+    download("https://nexus.bencodez.com/repository/maven-releases/com/bencodez/"
+             "votifierplus/1.4.3/votifierplus-1.4.3.jar", jar)
+    if hashlib.sha256(jar.read_bytes()).hexdigest() != (
+            "42015fc6fc45f9b865d6c3caa669b621902dbcbcaeaa7d98cfeec8a0dee388d0"):
+        raise AssertionError("Unexpected 1.4.3 artifact")
+    with ZipFile(jar) as archive:
+        server.template = archive.read("config.yml").decode().replace("\r\n", "\n")
+    server.configure()
+    # The old release predates the optional diagnostics accessor.
+    (server.plugins / "BukkitProbe.jar").unlink()
+    with server.running(old=True):
+        if "Enabling VotifierPlus v1.4.3" not in server.log.read_text(errors="replace"):
+            raise AssertionError("Previous version not enabled")
+    if not server.public.exists() or server.token not in server.config.read_text():
+        raise AssertionError("Old installation did not retain credentials")
+    for name in ("VotifierPlus.jar", "BukkitProbe.jar"):
+        shutil.copy(PLUGINS / name, server.plugins)
+    with server.running():
+        server.vote("UpgradeV1")
+        server.vote("UpgradeV2", server.token)
+    print("Verified upgrade from 1.4.3 on Paper 1.21.8")
+
+
+def paper(server):
+    upgrade(server)
+    server.strict = False
+    server.throttle = server.trusted = True
+    for level in ("INFO", "EXTRA", "DEV"):
+        server.debug = level
+        server.configure()
+        with server.running():
+            server.vote("TrustedPeer", server.token, proxy=True)
+            if level == "INFO":
+                for _ in range(2):
+                    server.submit("Rejected", "temporary-wrong-token", reject=True)
+                with socket.create_connection((server.host, server.port), timeout=5) as sock:
+                    if sock.recv(1):
+                        raise AssertionError("Throttle did not suppress the greeting")
+                wait(server.process, lambda: "Votifier throttling" in server.log.read_text(errors="replace"),
+                     "configured throttle")
+                time.sleep(3.5)
+                server.vote("Recovered", server.token)
+        if "Accepted connection from:" not in server.log.read_text(errors="replace"):
+            raise AssertionError(f"Missing debug evidence for {level}")
+    print("Verified throttle expiry, trusted source, debug levels and credential redaction")
+    try:
+        with socket.socket(socket.AF_INET6) as sock:
+            sock.bind(("::1", 0))
+    except OSError as error:
+        print("IPv6 loopback unavailable", error)
+        return
+    server.host = "::1"
+    server.configure()
+    with server.running():
+        server.vote("IPv6", server.token)
+        # Forward over IPv6 to a second live Paper receiver.
+        peer = backend(server, "ipv6", 1)
+        peer.host = "::1"
+        peer.targets = {"destination": (server, 2, True)}
+        peer.configure()
+        with peer.running():
+            server.record(peer.vote("ForwardIPv6", peer.token))
+            server.verify()
+
+
+def proxies(proxy):
+    alpha = backend(proxy, "alpha", 0)
+    beta = backend(proxy, "beta", 1)
+    beta.strict = True
+    beta.configure()
+    with alpha.running():
+        proxy.targets = {"alpha": (alpha, 1, True), "beta": (beta, 2, True)}
+        proxy.configure()
+        with proxy.running():
+            with beta.running():
+                proxy.submit("InvalidForward", "temporary-wrong-token", reject=True)
+                fields = proxy.vote("Both", proxy.token)
+                for server in (alpha, beta):
+                    server.record(fields)
+                    server.verify()
+                print("Verified RSA and signed forwarding to two Paper servers", flush=True)
+                if proxy.platform == "velocity":
+                    proxy.targets["beta"] = (beta, 2, False)
+                    proxy.reload()
+                    alpha.record(proxy.vote("OnlyAlpha", proxy.token))
+                    alpha.verify()
+                    # Remove alpha, add a new destination, then change its address and protocol.
+                    proxy.targets = {"active": (beta, 2, True)}
+                    proxy.reload()
+                    beta.record(proxy.vote("OnlyBeta", proxy.token))
+                    beta.verify()
+                    proxy.targets["active"] = (alpha, 1, True)
+                    proxy.reload()
+                    alpha.record(proxy.vote("Retargeted", proxy.token))
+                    alpha.verify()
+                    return
+            # The first successful write qualifies beta for its default retry.
+            # Keep alpha online and prove it does not get the same vote twice.
+            fields = proxy.vote("Outage", proxy.token)
+            alpha.record(fields)
+            alpha.verify()
+            wait(proxy.process, lambda: "Failed to forward vote to beta" in
+                 proxy.log.read_text(errors="replace"), "failed delivery to beta")
+            beta.record(fields)
+            with beta.running():
+                beta.verify(timeout=100)
+                fields = proxy.vote("Restored", proxy.token)
+                for server in (alpha, beta):
+                    server.record(fields)
+                    server.verify()
+                print("Verified retry to beta and exactly-once delivery on alpha", flush=True)

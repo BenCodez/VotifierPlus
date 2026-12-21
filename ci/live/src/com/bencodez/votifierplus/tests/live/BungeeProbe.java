@@ -14,6 +14,8 @@ public final class BungeeProbe extends Plugin implements Listener {
 
 	@EventHandler
 	public void onVote(VotifierEvent event) {
-		Receipt.record(event.getVote());
+		com.vexsoftware.votifier.bungee.VotifierPlusBungee plugin =
+				(com.vexsoftware.votifier.bungee.VotifierPlusBungee) getProxy().getPluginManager().getPlugin("VotifierPlus");
+		Receipt.record(event.getVote(), plugin.getNetworkHealthSnapshot());
 	}
 }
