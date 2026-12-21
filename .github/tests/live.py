@@ -137,7 +137,7 @@ def signature(token, payload):
     return base64.b64encode(hmac.digest(token.encode(), payload.encode(), "sha256")).decode()
 
 
-def submit(key, user, legacy=False):
+def submit(key, user, legacy=False, token=TOKEN):
     site = "LegacySite" if legacy else "TokenSite"
     stamp = str(int(time.time()))
     with socket.create_connection((HOST, 8192), timeout=10) as sock, sock.makefile("rb") as stream:
@@ -151,7 +151,7 @@ def submit(key, user, legacy=False):
         else:
             payload = json.dumps(dict(serviceName=site, username=user, address=HOST,
                                       timestamp=stamp, challenge=greeting[2]))
-            packet = (json.dumps(dict(payload=payload, signature=signature(TOKEN, payload))) + "\r\n").encode()
+            packet = (json.dumps(dict(payload=payload, signature=signature(token, payload))) + "\r\n").encode()
         sock.sendall(packet)
         if json.loads(stream.readline(512)) != {"status": "ok"}:
             raise AssertionError(f"Missing acknowledgement for {user}")
@@ -167,6 +167,8 @@ def receive(listener, count):
             challenge = secrets.token_hex(16)
             conn.sendall(f"VOTIFIER 2 {challenge}\r\n".encode())
             envelope = json.loads(stream.readline(8192))
+            if stream.read(1):
+                raise AssertionError("Additional data after forwarded vote")
             if not hmac.compare_digest(signature(FORWARD, envelope["payload"]), envelope["signature"]):
                 raise AssertionError("Wrong forwarding signature")
             vote = json.loads(envelope["payload"])
@@ -205,15 +207,18 @@ def main(platform):
                 expected.append(submit(key, "LegacyUser", True))
             with deliveries(listener, 4) as expected, ThreadPoolExecutor(4) as pool:
                 expected.extend(pool.map(lambda i: submit(key, f"TokenUser{i}"), range(4)))
+            config = public.parents[1] / ("config.yml" if root == "votifierplus" else "bungeeconfig.yml")
+            rotated = secrets.token_hex(24)
+            config.write_text(config.read_text().replace(TOKEN, rotated))
             send(f"{root} reload")
             expect(r"Reload(?:ed|ing) VotifierPlus|VotifierPlus .* reloaded")
             with deliveries(listener) as expected:
-                expected.append(submit(key, "AfterReload"))
+                expected.append(submit(key, "AfterReload", token=rotated))
         with server(platform, 2):
-            # Retain the original key and token across a complete JVM restart.
+            # Retain the original key and rotated token across a complete JVM restart.
             with deliveries(listener, 2) as expected:
                 expected.append(submit(key, "RestartV1", True))
-                expected.append(submit(key, "RestartV2"))
+                expected.append(submit(key, "RestartV2", token=rotated))
         listener.settimeout(1)
         try:
             extra, _ = listener.accept()
