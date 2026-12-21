@@ -61,6 +61,17 @@ jobs:
       - name: Exercise votes, reload and restart
         run: python3 ci/live/run.py ${{ matrix.platform }} ${{ matrix.version }}
 
+      - name: Check standalone command and signed forwarding
+        if: matrix.platform != 'spigot'
+        env:
+          MINECRAFT_EULA_ACCEPTED: 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/standalone/plugins"
+          cp VotifierPlus/target/live/VotifierPlus.jar "$RUNNER_TEMP/standalone/plugins/"
+          cd "$RUNNER_TEMP/standalone"
+          sha256sum plugins/VotifierPlus.jar
+          python3 -u "$GITHUB_WORKSPACE/.github/tests/live.py" "${{ matrix.platform }}"
+
   dependency-submission:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest

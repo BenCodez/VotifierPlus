@@ -23,5 +23,10 @@ The test submits synthetic V1 and V2 votes over TCP, checks acknowledgements
 and exact event fields, rotates the token by console reload, checks the old
 token produces no event, then restarts with the same data directory and checks
 the RSA key and both vote types again. Each proxy is tested as a receiver.
-The suite does not test proxy-to-backend forwarding. Only plugin JARs are
-uploaded. Server files and test credentials are temporary.
+Only plugin JARs are uploaded. Server files and test credentials are temporary.
+
+Paper, Folia, Velocity and BungeeCord also run `.github/tests/live.py` in a
+second directory containing only `plugins/VotifierPlus.jar`. This separate
+run uses the versions in that script. It verifies the console test command,
+V1 and concurrent V2 submissions, token rotation and restart against a local
+signed forwarding receiver. Each connection must contain exactly one vote.
