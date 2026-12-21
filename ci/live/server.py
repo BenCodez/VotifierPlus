@@ -17,7 +17,7 @@ PLUGINS = Path("VotifierPlus/target/live")
 
 
 def send(user, public_key, token=None, reject=False, *, address=ADDRESS, site="LiveCI",
-         stamp=None, proxy=False, legacy=False):
+         stamp=None, proxy=False, legacy=False, attempted=None):
     fields = [site, user, "192.0.2.1", stamp or str(int(time.time() * 1000))]
     with socket.create_connection(address, timeout=8) as conn, conn.makefile("rb") as reader:
         greeting = reader.readline(512).decode().split()
@@ -41,6 +41,8 @@ def send(user, public_key, token=None, reject=False, *, address=ADDRESS, site="L
             packet = (packet + "\r\n").encode()
         if proxy:
             packet = b"PROXY TCP4 203.0.113.10 127.0.0.1 1234 18192\r\n" + packet
+        if attempted is not None:
+            attempted.append(" ".join(fields))
         conn.sendall(packet)
         try:
             reply = reader.readline(512)
@@ -90,6 +92,7 @@ class Server:
         self.targets = {}
         self.private = [self.token]
         self.expected = []
+        self.uncertain = []
         self.key = root / "public.der"
         self.public = self.data / "rsa/public.key"
         self.boot = 0
@@ -147,23 +150,31 @@ class Server:
             self.kind, "reloaded")
         self.console(self.command + " reload", marker)
 
-    def record(self, fields, source=None):
+    def record(self, fields, source=None, *, uncertain=False):
         targets = ",".join(sorted(name for name, (_, _, active) in self.targets.items() if active))
         source = source or ("0:0:0:0:0:0:0:1" if self.host == "::1" else self.host)
-        self.expected.append(f"{fields} {source} [{targets}]")
+        records = self.uncertain if uncertain else self.expected
+        records.append(f"{fields} {source} [{targets}]")
 
     def receipts(self):
         path = self.root / "votes.txt"
         return path.read_text().splitlines() if path.exists() else []
 
+    def matches(self):
+        # A lost reply can leave one legitimate event. Never allow an
+        # unattempted, mismatched or duplicate event, even at shutdown.
+        actual = Counter(self.receipts())
+        required = Counter(self.expected)
+        return required <= actual <= required + Counter(self.uncertain)
+
     def verify(self, timeout=20):
         expected = Counter(self.expected)
         try:
-            wait(self.process, lambda: Counter(self.receipts()) == expected,
+            wait(self.process, self.matches,
                  f"{self.root.name} expected {len(self.expected)} exact events", timeout)
         except TimeoutError:
             actual = Counter(self.receipts())
-            print("Missing", expected - actual, "unexpected", actual - expected, flush=True)
+            print("Missing", expected - actual, "unexpected", actual - expected - Counter(self.uncertain), flush=True)
             raise
 
     def submit(self, user, token=None, **options):
@@ -207,7 +218,7 @@ class Server:
                 self.key.write_bytes(public)
                 yield
                 print("stop" if self.kind == "Bukkit" else "end", file=process.stdin, flush=True)
-                if process.wait(timeout=90) != 0 or Counter(self.receipts()) != Counter(self.expected):
+                if process.wait(timeout=90) != 0 or not self.matches():
                     raise AssertionError("Unclean shutdown or unexpected events")
             finally:
                 if process.poll() is None:

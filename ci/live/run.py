@@ -40,14 +40,15 @@ def reloads(server):
     # A receiver can close a pending connection while being retired. Every OK
     # response must correspond to exactly one event, even across that boundary.
     def traffic():
-        accepted = []
+        accepted, uncertain = [], []
         for i in range(40):
+            attempted = []
             try:
-                accepted.append(server.submit(f"During{i}", server.token))
+                accepted.append(server.submit(f"During{i}", server.token, attempted=attempted))
             except (EOFError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
-                pass
+                uncertain.extend(attempted)
             time.sleep(.05)
-        return accepted
+        return accepted, uncertain
 
     with ThreadPoolExecutor(1) as pool:
         result = pool.submit(traffic)
@@ -55,7 +56,10 @@ def reloads(server):
         if result.done():
             raise AssertionError("Load finished before reload")
         server.reload()
-        for fields in result.result():
+        accepted, uncertain = result.result()
+        for fields in uncertain:
+            server.record(fields, uncertain=True)
+        for fields in accepted:
             server.record(fields)
     server.verify()
     server.reload()

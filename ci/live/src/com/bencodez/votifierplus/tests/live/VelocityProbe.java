@@ -30,7 +30,9 @@ public final class VelocityProbe {
 			int receivers = 0;
 			int workers = 0;
 			for (Thread thread : Thread.getAllStackTraces().keySet()) {
-				if (thread instanceof VoteReceiver) {
+				// Shutdown closes the socket before the accept thread exits.
+				if (thread instanceof VoteReceiver receiver && receiver.getServer() != null
+						&& !receiver.getServer().isClosed()) {
 					receivers++;
 				}
 				if (thread.getName().startsWith("Votifier-Connection-")) {
