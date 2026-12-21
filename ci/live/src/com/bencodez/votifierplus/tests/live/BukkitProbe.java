@@ -14,6 +14,15 @@ public final class BukkitProbe extends JavaPlugin implements Listener {
 
 	@EventHandler
 	public void onVote(VotifierEvent event) {
-		Receipt.record(event.getVote());
+		if (Boolean.getBoolean("ci.folia")) {
+			try {
+				if (!Boolean.TRUE.equals(org.bukkit.Bukkit.class.getMethod("isGlobalTickThread").invoke(null))) {
+					throw new IllegalStateException("Vote outside the Folia global region");
+				}
+			} catch (ReflectiveOperationException error) {
+				throw new IllegalStateException(error);
+			}
+		}
+		Receipt.record(event.getVote(), com.vexsoftware.votifier.VotifierPlus.getInstance().getNetworkHealthSnapshot());
 	}
 }
