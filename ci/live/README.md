@@ -52,3 +52,15 @@ automatically selected port. Run it only on an isolated disposable host.
 Outside GitHub Actions, set ALLOW_FRESH_VOTIFIER=true to enable it.
 All synthetic traffic uses loopback. Allow enough memory for three JVMs
 when running the proxy scenarios. BungeeCord waits for the real first retry.
+
+Paper also upgrades a checksum-pinned 1.3 installation with its original
+RSA credentials. On upgraded 1.4.3 data, two offline Mineflayer clients
+exercise the test command on loopback. Only AllowedCI gets VotifierPlus.Test.
+Local Paper runs require Node.js 22+ and npm.
+Folia checks Unicode usernames and schedules two votes per second over
+three minutes. Velocity recovers from invalid and occupied ports and checks
+for more than 32 MiB of retained JVM heap growth over ten reloads. This
+threshold catches large regressions but cannot rule out small leaks.
+BungeeCord closes the listener during an active event and checks that
+in-memory retries expire on restart. With both destinations offline, only
+the destination allowing one cold retry should receive the post-restart vote.

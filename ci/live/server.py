@@ -90,6 +90,7 @@ class Server:
         self.token = secrets.token_hex(24)
         self.sites = {}
         self.targets = {}
+        self.retry_limits = {}
         self.private = [self.token]
         self.expected = []
         self.uncertain = []
@@ -127,6 +128,9 @@ class Server:
                 self.private.append(server.token)
                 text += (f"  {name}:\n    Enabled: {str(enabled).lower()}\n    Host: '{server.host}'\n"
                          f"    Port: {server.port}\n    Key: '{key}'\n    Token: '{token}'\n")
+                if name in self.retry_limits:
+                    text += (f"    ForwardingRetry:\n      MaxRetries: {self.retry_limits[name]}\n"
+                             "      RequirePreviousSuccessBeforeRetry: false\n")
         text += "\ntokens:\n"
         for name, secret in {"default": self.token, **self.sites}.items():
             self.private.append(secret)

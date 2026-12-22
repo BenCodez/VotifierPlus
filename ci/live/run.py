@@ -11,6 +11,7 @@ import time
 
 from prepare import prepare
 from server import Server, wait
+from resilience import listener_recovery, shutdown_vote, sustained
 
 
 def commands(server):
@@ -101,6 +102,7 @@ def basic(server):
         for _ in range(2):
             server.vote("Identical", server.token, stamp=stamp)
         reloads(server)
+        listener_recovery(server)
     if server.platform == "bungee":
         previous = server.port
         server.port += 1
@@ -127,9 +129,12 @@ def exercise(server):
         server.submit("InvalidToken", secrets.token_hex(24), reject=True)
         server.vote("ValidAfter", server.token)
         burst(server)
+        if server.platform == "folia":
+            sustained(server)
     if server.platform == "bungee":
         with server.running():
             server.vote("ThirdRestart", server.token)
+        shutdown_vote(server)
     print("Verified strict V2, invalid vote recovery, commands, diagnostics and persistence", flush=True)
 
 

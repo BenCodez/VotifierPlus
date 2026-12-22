@@ -1,12 +1,15 @@
 """Upgrade, listener settings and multi-server delivery on the existing live jobs."""
 import hashlib
+from pathlib import Path
 import shutil
+import subprocess
 import socket
 import time
 from zipfile import ZipFile
 
 from prepare import download, prepare
 from server import PLUGINS, Server, wait
+from resilience import retry_boundaries
 
 
 def backend(parent, name, index, version="26.4.1"):
@@ -20,34 +23,61 @@ def backend(parent, name, index, version="26.4.1"):
     return server
 
 
-def upgrade(parent):
-    server = backend(parent, "previous", 0, "1.21.8")
+def client_permissions(server):
+    client = server.root / "client"
+    client.mkdir()
+    shutil.copy(Path(__file__).with_name("permissions.cjs"), client)
+    subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
+                    "mineflayer@4.39.1"], cwd=client, check=True, timeout=150)
+    subprocess.run(["node", "permissions.cjs"], cwd=client, check=True, timeout=100)
+    server.record("ClientSite AllowedCI Address TestVote")
+    server.verify()
+    print("Verified denied and permitted player commands", flush=True)
+
+
+def upgrade(parent, version):
+    checksums = {
+        "1.3": "ac727e4071a9ffa563fcab58b7f129bf7eb38e115e6b61b4309115b630637ad2",
+        "1.4.3": "42015fc6fc45f9b865d6c3caa669b621902dbcbcaeaa7d98cfeec8a0dee388d0",
+    }
+    server = backend(parent, "previous-" + version, 0, "1.21.8")
     jar = server.plugins / "VotifierPlus.jar"
     download("https://nexus.bencodez.com/repository/maven-releases/com/bencodez/"
-             "votifierplus/1.4.3/votifierplus-1.4.3.jar", jar)
-    if hashlib.sha256(jar.read_bytes()).hexdigest() != (
-            "42015fc6fc45f9b865d6c3caa669b621902dbcbcaeaa7d98cfeec8a0dee388d0"):
-        raise AssertionError("Unexpected 1.4.3 artifact")
+             f"votifierplus/{version}/votifierplus-{version}.jar", jar)
+    if hashlib.sha256(jar.read_bytes()).hexdigest() != checksums[version]:
+        raise AssertionError(f"Unexpected {version} artifact")
     with ZipFile(jar) as archive:
         server.template = archive.read("config.yml").decode().replace("\r\n", "\n")
-    server.configure()
+    server.legacy = version == "1.3"
+    if server.legacy:
+        server.config.write_text(server.template.replace("host: 0.0.0.0", "host: 127.0.0.1").replace(
+            "port: 8192", f"port: {server.port}"))
+    else:
+        server.configure()
     # The old release predates the optional diagnostics accessor.
     (server.plugins / "BukkitProbe.jar").unlink()
     with server.running(old=True):
-        if "Enabling VotifierPlus v1.4.3" not in server.log.read_text(errors="replace"):
+        if f"Enabling VotifierPlus v{version}" not in server.log.read_text(errors="replace"):
             raise AssertionError("Previous version not enabled")
-    if not server.public.exists() or server.token not in server.config.read_text():
+    if not server.public.exists() or (not server.legacy and server.token not in server.config.read_text()):
         raise AssertionError("Old installation did not retain credentials")
     for name in ("VotifierPlus.jar", "BukkitProbe.jar"):
         shutil.copy(PLUGINS / name, server.plugins)
+    if not server.legacy:
+        # Disposable Paper server bound to loopback only.
+        with (server.root / "server.properties").open("a") as props:
+            print("\nonline-mode=false\nenforce-secure-profile=false", file=props)
     with server.running():
         server.vote("UpgradeV1")
-        server.vote("UpgradeV2", server.token)
-    print("Verified upgrade from 1.4.3 on Paper 1.21.8")
+        if not server.legacy:
+            server.vote("UpgradeV2", server.token)
+            client_permissions(server)
+    print(f"Verified upgrade from {version} on Paper 1.21.8")
 
 
 def paper(server):
-    upgrade(server)
+    upgrade(server, "1.3")
+    upgrade(server, "1.4.3")
     server.strict = False
     server.throttle = server.trusted = True
     for level in ("INFO", "EXTRA", "DEV"):
@@ -134,3 +164,4 @@ def proxies(proxy):
                     server.record(fields)
                     server.verify()
                 print("Verified retry to beta and exactly-once delivery on alpha", flush=True)
+    retry_boundaries(proxy, alpha, beta)

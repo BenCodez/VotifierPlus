@@ -2,6 +2,7 @@ package com.bencodez.votifierplus.tests.live;
 
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import com.vexsoftware.votifier.model.VotifierEvent;
@@ -10,6 +11,13 @@ public final class BukkitProbe extends JavaPlugin implements Listener {
 	@Override
 	public void onEnable() {
 		getServer().getPluginManager().registerEvents(this, this);
+	}
+
+	@EventHandler
+	public void onJoin(PlayerJoinEvent event) {
+		if ("AllowedCI".equals(event.getPlayer().getName()) && !event.getPlayer().isOp()) {
+			event.getPlayer().addAttachment(this, "VotifierPlus.Test", true);
+		}
 	}
 
 	@EventHandler
