@@ -13,8 +13,14 @@ import com.vexsoftware.votifier.net.VoteProtocolPolicy;
 public class Config extends VelocityYMLFile {
 
 	public Config(File file) {
+		this(file, true);
+	}
+
+	Config(File file, boolean publish) {
 		super(file);
-		VoteProtocolPolicy.setDisableV1(getDisableV1());
+		if (publish) {
+			VoteProtocolPolicy.setDisableV1(getDisableV1());
+		}
 	}
 
 	public String getHost() {
@@ -59,7 +65,6 @@ public class Config extends VelocityYMLFile {
 	}
 
 	public boolean getTokenSupport() {
-		VoteProtocolPolicy.setDisableV1(getDisableV1());
 		return getBoolean(getNode("TokenSupport"), false);
 	}
 

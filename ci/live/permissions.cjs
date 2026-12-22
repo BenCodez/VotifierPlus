@@ -1,6 +1,6 @@
 const mineflayer = require('mineflayer')
 
-function testCommand(username, expected) {
+function testCommand(username, command, expected) {
   return new Promise((resolve, reject) => {
     const bot = mineflayer.createBot({
       host: '127.0.0.1', port: 25566, username, version: '1.21.8', auth: 'offline'
@@ -23,14 +23,25 @@ function testCommand(username, expected) {
           bot.quit()
         }
       })
-      bot.chat(`/votifierplus test ${username} ClientSite`)
+      bot.chat(`/votifierplus ${command}`)
     })
   })
 }
 
-testCommand('VisitorCI', /not have enough permission/i)
-  .then(() => testCommand('AllowedCI', /check console for test results/i))
-  .catch(error => {
-    console.error(error.message)
-    process.exit(1)
-  })
+async function verifyPermissions() {
+  const denied = /not have enough permission/i
+  await testCommand('VisitorCI', 'test VisitorCI ClientSite', denied)
+  await testCommand('AllowedCI', 'test AllowedCI ClientSite', /check console for test results/i)
+  await testCommand('NoHelpCI', 'help', denied)
+  await testCommand('HelpCI', 'help', /GenerateKeys/i)
+  await testCommand('NoReloadCI', 'reload', denied)
+  await testCommand('ReloadCI', 'reload', /VotifierPlus .* reloaded/i)
+  // GenerateKeys is console-only, even with its permission node.
+  await testCommand('NoKeysCI', 'generatekeys', /console command only/i)
+  await testCommand('KeysCI', 'generatekeys', /console command only/i)
+}
+
+verifyPermissions().catch(error => {
+  console.error(error.message)
+  process.exit(1)
+})

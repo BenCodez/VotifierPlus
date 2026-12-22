@@ -110,6 +110,8 @@ public abstract class VoteReceiver extends Thread {
 	private final Object lifecycleLock = new Object();
 	private final Set<Socket> connections = new HashSet<>();
 	private final AtomicLong rejectedForwardingJobs = new AtomicLong();
+	private final CountDownLatch startup = new CountDownLatch(1);
+	private volatile boolean initialized;
 	private final CountDownLatch retirementComplete = new CountDownLatch(1);
 	private Thread retirementOwner;
 	private volatile boolean retirementCleanupComplete;
@@ -383,6 +385,19 @@ public abstract class VoteReceiver extends Thread {
 		return 256;
 	}
 
+	// Reload must not acknowledge a receiver that failed to initialize on its I/O thread.
+	final void startAndAwaitReady() {
+		start();
+		try {
+			if (!startup.await(DRAIN_SECONDS, TimeUnit.SECONDS) || !initialized || !running) {
+				throw new IllegalStateException("Receiver did not start");
+			}
+		} catch (InterruptedException ex) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException("Receiver startup interrupted", ex);
+		}
+	}
+
 	@Override
 	public void run() {
 		try {
@@ -402,6 +417,8 @@ public abstract class VoteReceiver extends Thread {
 						+ "Set DisableV1: true to require token-authenticated V2 votes.");
 			}
 			VoteConnectionHandler handler = new VoteConnectionHandler(this, throttleService);
+			initialized = true;
+			startup.countDown();
 			while (running) {
 				try {
 					submitConnection(acceptSocket(), handler);
@@ -419,6 +436,7 @@ public abstract class VoteReceiver extends Thread {
 				}
 			}
 		} finally {
+			startup.countDown();
 			if (running) {
 				shutdown();
 			}

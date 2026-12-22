@@ -39,6 +39,8 @@ import com.vexsoftware.votifier.diagnostic.VotifierDiagnosticsSnapshot;
 import com.vexsoftware.votifier.model.Vote;
 import com.vexsoftware.votifier.net.ForwardRetryConfig;
 import com.vexsoftware.votifier.net.ThrottleConfig;
+import com.vexsoftware.votifier.net.ReceiverReload;
+import com.vexsoftware.votifier.net.VoteProtocolPolicy;
 import com.vexsoftware.votifier.net.VoteReceiver;
 import com.vexsoftware.votifier.util.ZipResourceReader;
 
@@ -55,11 +57,12 @@ public class VotifierPlusVelocity {
 	}
 	@Getter
 	private volatile VoteReceiver voteReceiver;
+	private boolean stopped;
 	@Getter
-	private Config config;
+	private volatile Config config;
 	@Getter
 	@Setter
-	private KeyPair keyPair;
+	private volatile KeyPair keyPair;
 	private ProxyServer server;
 	private Logger logger;
 	@Getter
@@ -79,21 +82,18 @@ public class VotifierPlusVelocity {
 	}
 
 	@Subscribe
-	public void onProxyDisable(ProxyShutdownEvent event) {
+	public synchronized void onProxyDisable(ProxyShutdownEvent event) {
+		stopped = true;
 		if (voteReceiver != null) {
 			voteReceiver.shutdown();
 			voteReceiver = null;
 		}
 	}
 
-	private HashMap<String, Key> tokens = new HashMap<String, Key>();
+	private Map<String, Key> tokens;
 
-	private void loadTokens() {
-		tokens.clear();
-		if (!config.containsTokens()) {
-			config.setToken("default", TokenUtil.newToken());
-		}
-
+	private Map<String, Key> readTokens(Config config) {
+		Map<String, Key> tokens = new HashMap<>();
 		for (ConfigurationNode key : config.getTokens()) {
 			String tokenId = String.valueOf(key.key());
 			String token = config.getToken(tokenId);
@@ -105,6 +105,7 @@ public class VotifierPlusVelocity {
 
 			tokens.put(tokenId, TokenUtil.createKeyFrom(token));
 		}
+		return tokens;
 	}
 
 	private void getVersionFile() {
@@ -132,7 +133,8 @@ public class VotifierPlusVelocity {
 	}
 
 	@Subscribe
-	public void onProxyInitialization(ProxyInitializeEvent event) {
+	public synchronized void onProxyInitialization(ProxyInitializeEvent event) {
+		stopped = false;
 		File configFile = new File(dataDirectory.toFile(), "bungeeconfig.yml");
 		configFile.getParentFile().mkdirs();
 		if (!configFile.exists()) {
@@ -157,7 +159,10 @@ public class VotifierPlusVelocity {
 		}
 		config = new Config(configFile);
 
-		loadTokens();
+		if (!config.containsTokens()) {
+			config.setToken("default", TokenUtil.newToken());
+		}
+		tokens = readTokens(config);
 
 		CommandMeta meta = server.getCommandManager().metaBuilder("votifierplusbungee")
 				// Specify other aliases (optional)
@@ -203,9 +208,8 @@ public class VotifierPlusVelocity {
 
 	}
 
-	private boolean loadVoteReceiver() {
-		try {
-			VoteReceiver receiver = new VoteReceiver(config.getHost(), config.getPort()) {
+	private VoteReceiver bindReceiver(Config config, Map<String, Key> tokens) throws Exception {
+		return new VoteReceiver(config.getHost(), config.getPort()) {
 
 				@Override
 				public void logWarning(String warn) {
@@ -285,6 +289,11 @@ public class VotifierPlusVelocity {
 				}
 
 				@Override
+				public boolean isDisableV1() {
+					return config.getDisableV1();
+				}
+
+				@Override
 				public boolean isUseTokens() {
 					return config.getTokenSupport();
 				}
@@ -292,7 +301,7 @@ public class VotifierPlusVelocity {
 				@Override
 				public java.util.Set<String> getTrustedProxyIps() {
 				Set<String> ips = new HashSet<String>();
-				ConfigurationNode node = getConfig().getNode("TrustedProxyIps");
+				ConfigurationNode node = config.getNode("TrustedProxyIps");
 				if (node != null && !node.virtual()) {
 				for (ConfigurationNode item : node.childrenList()) {
 				Object raw = item.raw();
@@ -305,14 +314,14 @@ public class VotifierPlusVelocity {
 				@Override
 				protected ForwardRetryConfig getForwardRetryConfig() {
 					return ForwardRetryConfig.parse(
-							getConfig().getNode("ForwardingRetry", "RetryIntervalSeconds").raw(),
-							getConfig().getNode("ForwardingRetry", "MaxRetries").raw(),
-							getConfig().getNode("ForwardingRetry", "RequirePreviousSuccessBeforeRetry").raw());
+							config.getNode("ForwardingRetry", "RetryIntervalSeconds").raw(),
+							config.getNode("ForwardingRetry", "MaxRetries").raw(),
+							config.getNode("ForwardingRetry", "RequirePreviousSuccessBeforeRetry").raw());
 				}
 
 				@Override
 				public ThrottleConfig getThrottleConfig() {
-					ConfigurationNode root = getConfig().getNode("ConnectionThrottle");
+					ConfigurationNode root = config.getNode("ConnectionThrottle");
 					if (root == null || root.virtual()) {
 						return new ThrottleConfig(false, Collections.<String>emptySet(), "2m", 20, "5m", 8, "10m", true,
 								6, "15m", "60s");
@@ -357,6 +366,11 @@ public class VotifierPlusVelocity {
 				}
 
 			};
+	}
+
+	private boolean loadVoteReceiver() {
+		try {
+			VoteReceiver receiver = bindReceiver(config, tokens);
 			receiver.start();
 			voteReceiver = receiver;
 
@@ -368,13 +382,33 @@ public class VotifierPlusVelocity {
 		}
 	}
 
-	public boolean reload() {
-		if (voteReceiver != null) {
-			voteReceiver.shutdown();
-			voteReceiver = null;
+	public synchronized boolean reload() {
+		if (stopped) {
+			return false;
 		}
-		config.reload();
-		loadTokens();
-		return loadVoteReceiver();
+		try {
+			File file = new File(dataDirectory.toFile(), "bungeeconfig.yml");
+			if (!file.isFile()) {
+				throw new IllegalArgumentException("Missing configuration");
+			}
+			// Reject malformed YAML before the convenience loader can log parser input or use defaults.
+			YamlConfigurationLoader.builder().path(file.toPath()).build().load();
+			Config candidate = new Config(file, false);
+			Map<String, Key> candidateTokens = readTokens(candidate);
+			if (candidateTokens.isEmpty() && (candidate.getTokenSupport() || candidate.getDisableV1())) {
+				throw new IllegalArgumentException("Missing vote tokens");
+			}
+			VoteReceiver next = ReceiverReload.replace(voteReceiver, candidate.getHost(), candidate.getPort(),
+					() -> bindReceiver(candidate, candidateTokens), () -> bindReceiver(config, tokens),
+					previous -> voteReceiver = previous);
+			config = candidate;
+			tokens = candidateTokens;
+			VoteProtocolPolicy.setDisableV1(candidate.getDisableV1());
+			voteReceiver = next;
+			return true;
+		} catch (Exception ex) {
+			logger.error("Vote receiver reload failed (" + ex.getClass().getSimpleName() + ")");
+			return false;
+		}
 	}
 }

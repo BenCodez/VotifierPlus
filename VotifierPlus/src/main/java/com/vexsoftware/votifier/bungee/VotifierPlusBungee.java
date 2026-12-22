@@ -24,6 +24,8 @@ import com.vexsoftware.votifier.diagnostic.VotifierDiagnosticsSnapshot;
 import com.vexsoftware.votifier.model.Vote;
 import com.vexsoftware.votifier.net.ForwardRetryConfig;
 import com.vexsoftware.votifier.net.ThrottleConfig;
+import com.vexsoftware.votifier.net.ReceiverReload;
+import com.vexsoftware.votifier.net.VoteProtocolPolicy;
 import com.vexsoftware.votifier.net.VoteReceiver;
 import com.vexsoftware.votifier.util.ZipResourceReader;
 
@@ -42,31 +44,33 @@ public class VotifierPlusBungee extends Plugin {
 	private VotifierPlusBungee instance;
 	@Getter
 	private volatile VoteReceiver voteReceiver;
+	private boolean stopped;
 	@Getter
-	private Config config;
+	private volatile Config config;
 	@Getter
 	@Setter
-	private KeyPair keyPair;
+	private volatile KeyPair keyPair;
 	private String buildNumber = "NOTSET";
-	private Map<String, Key> tokens = new HashMap<String, Key>();
+	private Map<String, Key> tokens;
 
-	private void loadTokens() {
-		tokens.clear();
-		if (!config.containsTokens()) {
-			config.setToken("default", TokenUtil.newToken());
-		}
-
+	private Map<String, Key> readTokens(Config config) {
+		Map<String, Key> tokens = new HashMap<>();
 		for (String key : config.getTokens()) {
 			tokens.put(key, TokenUtil.createKeyFrom(config.getToken(key)));
 		}
+		return tokens;
 	}
 
 	@Override
-	public void onEnable() {
+	public synchronized void onEnable() {
+		stopped = false;
 		instance = this;
 		config = new Config(this);
 		config.load();
-		loadTokens();
+		if (!config.containsTokens()) {
+			config.setToken("default", TokenUtil.newToken());
+		}
+		tokens = readTokens(config);
 		getProxy().getPluginManager().registerCommand(this, new VotifierPlusCommand(this));
 		File rsaDirectory = new File(getDataFolder() + "/rsa");
 
@@ -123,26 +127,45 @@ public class VotifierPlusBungee extends Plugin {
 	}
 
 	public void reload() {
-		if (voteReceiver != null) {
-			voteReceiver.shutdown();
-			voteReceiver = null;
+		tryReload();
+	}
+
+	public synchronized boolean tryReload() {
+		if (stopped) {
+			return false;
 		}
-		config.load();
-		loadTokens();
-		loadVoteReceiver();
+		try {
+			Config candidate = new Config(this);
+			candidate.loadExisting();
+			Map<String, Key> candidateTokens = readTokens(candidate);
+			if (candidateTokens.isEmpty() && (candidate.getTokenSupport() || candidate.getDisableV1())) {
+				throw new IllegalArgumentException("Missing vote tokens");
+			}
+			VoteReceiver next = ReceiverReload.replace(voteReceiver, candidate.getHost(), candidate.getPort(),
+					() -> bindReceiver(candidate, candidateTokens), () -> bindReceiver(config, tokens),
+					previous -> voteReceiver = previous);
+			config = candidate;
+			tokens = candidateTokens;
+			VoteProtocolPolicy.setDisableV1(candidate.getDisableV1());
+			voteReceiver = next;
+			return true;
+		} catch (Exception ex) {
+			getLogger().warning("Vote receiver reload failed (" + ex.getClass().getSimpleName() + ")");
+			return false;
+		}
 	}
 
 	@Override
-	public void onDisable() {
+	public synchronized void onDisable() {
+		stopped = true;
 		if (voteReceiver != null) {
 			voteReceiver.shutdown();
 			voteReceiver = null;
 		}
 	}
 
-	private void loadVoteReceiver() {
-		try {
-			voteReceiver = new VoteReceiver(config.getHost(), config.getPort()) {
+	private VoteReceiver bindReceiver(Config config, Map<String, Key> tokens) throws Exception {
+		return new VoteReceiver(config.getHost(), config.getPort()) {
 
 				@Override
 				public void logWarning(String warn) {
@@ -216,27 +239,32 @@ public class VotifierPlusBungee extends Plugin {
 				}
 
 				@Override
+				public boolean isDisableV1() {
+					return config.getDisableV1();
+				}
+
+				@Override
 				public boolean isUseTokens() {
 					return config.getTokenSupport();
 				}
 
 				@Override
 				public java.util.Set<String> getTrustedProxyIps() {
-				List<String> ips = getConfig().getData().getStringList("TrustedProxyIps");
+				List<String> ips = config.getData().getStringList("TrustedProxyIps");
 				return ips == null ? Collections.<String>emptySet() : new HashSet<String>(ips);
 				}
 
 				@Override
 				protected ForwardRetryConfig getForwardRetryConfig() {
 					return ForwardRetryConfig.parse(
-							getConfig().getData().get("ForwardingRetry.RetryIntervalSeconds"),
-							getConfig().getData().get("ForwardingRetry.MaxRetries"),
-							getConfig().getData().get("ForwardingRetry.RequirePreviousSuccessBeforeRetry"));
+							config.getData().get("ForwardingRetry.RetryIntervalSeconds"),
+							config.getData().get("ForwardingRetry.MaxRetries"),
+							config.getData().get("ForwardingRetry.RequirePreviousSuccessBeforeRetry"));
 				}
 
 				@Override
 				public ThrottleConfig getThrottleConfig() {
-				  Configuration root = getConfig().getData().getSection("ConnectionThrottle");
+				  Configuration root = config.getData().getSection("ConnectionThrottle");
 
 				  if (root == null) {
 				    return new ThrottleConfig(
@@ -289,6 +317,11 @@ public class VotifierPlusBungee extends Plugin {
 				}
 
 			};
+	}
+
+	private void loadVoteReceiver() {
+		try {
+			voteReceiver = bindReceiver(config, tokens);
 			voteReceiver.start();
 
 			getLogger().info("Votifier enabled.");

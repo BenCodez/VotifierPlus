@@ -1,8 +1,12 @@
 """Additional end-to-end checks on disposable, local-only servers."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+import secrets
 import socket
 import time
+from threading import Event
 
-from server import wait
+from server import send, wait
 
 
 def sustained(server):
@@ -17,20 +21,27 @@ def sustained(server):
     print("Verified Unicode V2 events and 361 sustained votes over 180 seconds", flush=True)
 
 
-def failed_reload(server, port):
-    original = server.port
-    server.port = port
-    server.configure()
-    server.console(server.command + " reload", "Failed to reload VotifierPlus")
-    server.port = original
-    server.reload()
-    server.vote("RecoveredPort", server.token)
-
-
 def listener_recovery(server):
-    failed_reload(server, 65536)
+    # Run in strict mode. Even a rejected proposal that changes credentials
+    # and protocol must leave the working listener's policy untouched.
+    original = server.config.read_text()
+    candidate = secrets.token_hex(24)
+    server.private.append(candidate)
+    changed = original.replace(server.token, candidate).replace("DisableV1: true", "DisableV1: false")
+
+    def reject_config(contents, name):
+        if contents is None:
+            server.config.unlink()
+        else:
+            server.config.write_text(contents)
+        server.console(server.command + " reload", "Failed to reload VotifierPlus")
+        server.submit("Uncommitted", candidate, reject=True)
+        server.submit("StillStrict", reject=True)
+        server.vote(name, server.token)
+
+    reject_config(changed.replace(f"port: {server.port}", "port: 65536"), "InvalidPort")
     with socket.create_server((server.host, 0)) as occupied:
-        failed_reload(server, occupied.getsockname()[1])
+        reject_config(changed.replace(f"port: {server.port}", f"port: {occupied.getsockname()[1]}"), "BusyPort")
         occupied.settimeout(2)
         with socket.create_connection(occupied.getsockname(), timeout=2) as client:
             connection, _ = occupied.accept()
@@ -40,7 +51,47 @@ def listener_recovery(server):
                 with connection.makefile("rb") as stream:
                     if stream.read(2) != b"CI":
                         raise AssertionError("Existing port owner was disrupted")
-    print("Verified invalid and occupied port recovery", flush=True)
+    reject_config(None, "MissingFile")
+    reject_config("", "EmptyFile")
+    reject_config("host: [broken", "DamagedFile")
+    server.reload()
+    server.vote("RecoveredPort", server.token)
+    print("Verified uninterrupted strict delivery across five failed reloads", flush=True)
+
+
+def rotate_site(server):
+    old = server.sites["Alpha"]
+    server.sites["Alpha"] = secrets.token_hex(24)
+    server.reload()
+    server.submit("OldAlpha", old, site="Alpha", reject=True)
+    for site in ("Alpha", "Beta"):
+        server.vote("SiteRotation", server.sites[site], site=site)
+    server.vote("DefaultKept", server.token)
+
+
+def rotate_keys(server):
+    old = server.root / "previous.der"
+    old.write_bytes(server.key.read_bytes())
+    with ThreadPoolExecutor(1) as pool:
+        # Keep authenticated votes flowing across the actual command.
+        def traffic():
+            accepted = []
+            while not done.is_set() or len(accepted) < 4:
+                accepted.append(server.submit(f"Rotate{len(accepted)}", server.token))
+                time.sleep(.05)
+            return accepted
+
+        done = Event()
+        future = pool.submit(traffic)
+        try:
+            wait(server.process, lambda: len(server.receipts()) > len(server.expected), "rotation traffic")
+            server.console(server.command + " generatekeys", "New keys generated")
+        finally:
+            done.set()
+        for fields in future.result():
+            server.record(fields)
+    server.verify()
+    send("OldRSA", old, address=(server.host, server.port), reject=True)
 
 
 def shutdown_vote(server):
@@ -78,7 +129,20 @@ def retry_boundaries(proxy, alpha, beta):
         destination.port = port + 100
         destination.configure()
     with alpha.running(), beta.running():
+        # Keep the original target addresses even while the backends warm up.
+        for name, (target, protocol, enabled) in list(proxy.targets.items()):
+            snapshot = copy(target)
+            snapshot.port = ports[target]
+            proxy.targets[name] = (snapshot, protocol, enabled)
         with proxy.running():
+            queued("QueuedReload")
+            proxy.reload()
+            queued("QueuedRemoved")
+            saved = proxy.targets.pop("beta")
+            proxy.reload()
+            proxy.vote("Removed", proxy.token)
+            proxy.targets["beta"] = saved
+            proxy.reload()
             started = time.monotonic()
             pending = queued("QueuedAfter")
             for destination, port in ports.items():
@@ -96,4 +160,37 @@ def retry_boundaries(proxy, alpha, beta):
             for destination in (alpha, beta):
                 destination.record(fields)
                 destination.verify()
-            print("Verified restart discarded old retry, alpha disabled, beta retried once", flush=True)
+            print("Verified restart, reload and removal discarded pending retries", flush=True)
+            retry_exhaustion(proxy, alpha, beta)
+
+
+def retry_exhaustion(proxy, alpha, beta):
+    port = beta.port
+    beta.port += 100
+    beta.reload()
+    proxy.retry_limits["beta"] = 2
+    proxy.reload()
+    # Count TCP attempts directly. Closing before the V2 greeting is an
+    # unambiguous failed send, even when repeated log messages are suppressed.
+    with socket.create_server((beta.host, port)) as offline:
+        alpha.record(proxy.vote("Exhaust", proxy.token))
+        for timeout in (10, 80, 10):
+            offline.settimeout(timeout)
+            connection, _ = offline.accept()
+            connection.close()
+        alpha.verify()
+        offline.settimeout(5)
+        try:
+            connection, _ = offline.accept()
+        except TimeoutError:
+            pass
+        else:
+            connection.close()
+            raise AssertionError("Retry exceeded configured limit")
+    beta.port = port
+    beta.reload()
+    fields = proxy.vote("AfterExhaust", proxy.token)
+    for target in (alpha, beta):
+        target.record(fields)
+        target.verify()
+    print("Verified retry exhaustion and fresh delivery", flush=True)

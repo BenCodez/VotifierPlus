@@ -61,6 +61,8 @@ import com.vexsoftware.votifier.model.Vote;
 import com.vexsoftware.votifier.model.VotifierEvent;
 import com.vexsoftware.votifier.net.ForwardRetryConfig;
 import com.vexsoftware.votifier.net.ThrottleConfig;
+import com.vexsoftware.votifier.net.ReceiverReload;
+import com.vexsoftware.votifier.net.VoteProtocolPolicy;
 import com.vexsoftware.votifier.net.VoteReceiver;
 import com.vexsoftware.votifier.util.ZipResourceReader;
 
@@ -84,7 +86,7 @@ public class VotifierPlus extends JavaPlugin {
 	private static VotifierPlus instance;
 
 	@Getter
-	public Config configFile;
+	public volatile Config configFile;
 
 	@Getter
 	@Setter
@@ -92,10 +94,11 @@ public class VotifierPlus extends JavaPlugin {
 
 	/** The vote receiver. */
 	private volatile VoteReceiver voteReceiver;
+	private boolean stopped;
 
 	/** The RSA key pair. */
 	@Setter
-	private KeyPair keyPair;
+	private volatile KeyPair keyPair;
 
 	@Getter
 	private ArrayList<CommandHandler> commands = new ArrayList<CommandHandler>();
@@ -112,21 +115,22 @@ public class VotifierPlus extends JavaPlugin {
 	@Getter
 	private BukkitScheduler bukkitScheduler;
 
-	private HashMap<String, Key> tokens = new HashMap<String, Key>();
+	private Map<String, Key> tokens;
 
-	private void loadTokens() {
-		tokens.clear();
+	private Map<String, Key> readTokens(Config configFile) {
+		Map<String, Key> tokens = new HashMap<>();
 		if (!configFile.getData().contains("tokens")) {
-			configFile.setValue("tokens.default", TokenUtil.newToken());
+			return tokens;
 		}
-
 		for (String key : configFile.getData().getConfigurationSection("tokens").getKeys(false)) {
 			tokens.put(key, TokenUtil.createKeyFrom(configFile.getData().getString("tokens." + key)));
 		}
+		return tokens;
 	}
 
 	@Override
-	public void onEnable() {
+	public synchronized void onEnable() {
+		stopped = false;
 		instance = this;
 		bukkitScheduler = new BukkitScheduler(instance);
 
@@ -168,7 +172,10 @@ public class VotifierPlus extends JavaPlugin {
 			configFile.setValue("tokens.default", TokenUtil.newToken());
 		}
 		configFile.loadValues();
-		loadTokens();
+		if (!configFile.getData().contains("tokens")) {
+			configFile.setValue("tokens.default", TokenUtil.newToken());
+		}
+		tokens = readTokens(configFile);
 
 		loadVersionFile();
 
@@ -271,9 +278,8 @@ public class VotifierPlus extends JavaPlugin {
 
 	}
 
-	private void loadVoteReceiver() {
-		try {
-			voteReceiver = new VoteReceiver(configFile.getHost(), configFile.getPort()) {
+	private VoteReceiver bindReceiver(Config configFile, Map<String, Key> tokens) throws Exception {
+		return new VoteReceiver(configFile.getHost(), configFile.getPort()) {
 
 				@Override
 				public void logWarning(String warn) {
@@ -346,26 +352,31 @@ public class VotifierPlus extends JavaPlugin {
 				}
 
 				@Override
+				public boolean isDisableV1() {
+					return configFile.isDisableV1();
+				}
+
+				@Override
 				public boolean isUseTokens() {
 					return configFile.isTokenSupport();
 				}
 
 				@Override
 				public java.util.Set<String> getTrustedProxyIps() {
-					return new java.util.HashSet<String>(getConfigFile().getData().getStringList("TrustedProxyIps"));
+					return new java.util.HashSet<String>(configFile.getData().getStringList("TrustedProxyIps"));
 				}
 
 				@Override
 				protected ForwardRetryConfig getForwardRetryConfig() {
 					return ForwardRetryConfig.parse(
-							getConfigFile().getData().get("ForwardingRetry.RetryIntervalSeconds"),
-							getConfigFile().getData().get("ForwardingRetry.MaxRetries"),
-							getConfigFile().getData().get("ForwardingRetry.RequirePreviousSuccessBeforeRetry"));
+							configFile.getData().get("ForwardingRetry.RetryIntervalSeconds"),
+							configFile.getData().get("ForwardingRetry.MaxRetries"),
+							configFile.getData().get("ForwardingRetry.RequirePreviousSuccessBeforeRetry"));
 				}
 
 				@Override
 				public ThrottleConfig getThrottleConfig() {
-					ConfigurationSection root = getConfigFile().getData().getConfigurationSection("ConnectionThrottle");
+					ConfigurationSection root = configFile.getData().getConfigurationSection("ConnectionThrottle");
 
 					if (root == null) {
 						return new ThrottleConfig(false, Collections.<String>emptySet(), "2m", 20, "5m", 8, "10m", true,
@@ -409,6 +420,11 @@ public class VotifierPlus extends JavaPlugin {
 				}
 
 			};
+	}
+
+	private void loadVoteReceiver() {
+		try {
+			voteReceiver = bindReceiver(configFile, tokens);
 			voteReceiver.start();
 
 			getLogger().info("Votifier enabled.");
@@ -456,7 +472,8 @@ public class VotifierPlus extends JavaPlugin {
 	}
 
 	@Override
-	public void onDisable() {
+	public synchronized void onDisable() {
+		stopped = true;
 		// Interrupt the vote receiver.
 		if (voteReceiver != null) {
 			voteReceiver.shutdown();
@@ -522,10 +539,38 @@ public class VotifierPlus extends JavaPlugin {
 	}
 
 	public void reload() {
-		voteReceiver.shutdown();
-		configFile.reloadData();
-		loadTokens();
-		loadVoteReceiver();
+		tryReload();
+	}
+
+	public synchronized boolean tryReload() {
+		if (stopped) {
+			return false;
+		}
+		try {
+			YamlConfiguration data = new YamlConfiguration();
+			data.load(new File(getDataFolder(), "config.yml"));
+			if (!data.isInt("port")) {
+				throw new IllegalArgumentException("Missing listener port");
+			}
+			Config candidate = new Config(this);
+			candidate.setData(data);
+			candidate.readValues();
+			Map<String, Key> candidateTokens = readTokens(candidate);
+			if (candidateTokens.isEmpty() && (candidate.isTokenSupport() || candidate.isDisableV1())) {
+				throw new IllegalArgumentException("Missing vote tokens");
+			}
+			VoteReceiver next = ReceiverReload.replace(voteReceiver, candidate.getHost(), candidate.getPort(),
+					() -> bindReceiver(candidate, candidateTokens), () -> bindReceiver(configFile, tokens),
+					previous -> voteReceiver = previous);
+			configFile = candidate;
+			tokens = candidateTokens;
+			VoteProtocolPolicy.setDisableV1(candidate.isDisableV1());
+			voteReceiver = next;
+			return true;
+		} catch (Exception ex) {
+			getLogger().warning("Vote receiver reload failed (" + ex.getClass().getSimpleName() + ")");
+			return false;
+		}
 	}
 
 	private YamlConfiguration getVersionFile() {
