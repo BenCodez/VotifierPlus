@@ -11,7 +11,7 @@ import time
 
 from prepare import prepare
 from server import Server, wait
-from resilience import listener_recovery, shutdown_vote, sustained
+from resilience import listener_recovery, rotate_keys, rotate_site, shutdown_vote, sustained
 
 
 def commands(server):
@@ -86,7 +86,8 @@ def basic(server):
         for site, stamp in zip(("Vote.Example.org", "Site Name", "Mixed_Site-2!"),
                                (str(int(time.time())), str(int(time.time() * 1000)), "TestVote")):
             server.vote("Timestamp", server.token, site=site, stamp=stamp)
-    server.console(server.command + " generatekeys", "New keys generated")
+    rotate_site(server)
+    rotate_keys(server)
     new_key = base64.b64decode(server.public.read_bytes())
     if new_key == server.key.read_bytes():
         raise AssertionError("Key was not replaced")
@@ -102,7 +103,6 @@ def basic(server):
         for _ in range(2):
             server.vote("Identical", server.token, stamp=stamp)
         reloads(server)
-        listener_recovery(server)
     if server.platform == "bungee":
         previous = server.port
         server.port += 1
@@ -128,6 +128,7 @@ def exercise(server):
         server.submit("DisabledLegacy", reject=True)
         server.submit("InvalidToken", secrets.token_hex(24), reject=True)
         server.vote("ValidAfter", server.token)
+        listener_recovery(server)
         burst(server)
         if server.platform == "folia":
             sustained(server)

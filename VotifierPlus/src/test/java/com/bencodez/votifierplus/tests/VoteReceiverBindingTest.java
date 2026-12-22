@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 import javax.crypto.KeyGenerator;
@@ -31,9 +32,57 @@ import org.junit.jupiter.api.Test;
 import com.google.gson.JsonObject;
 import com.vexsoftware.votifier.ForwardServer;
 import com.vexsoftware.votifier.model.Vote;
+import com.vexsoftware.votifier.net.ReceiverReload;
 import com.vexsoftware.votifier.net.VoteReceiver;
 
 public class VoteReceiverBindingTest {
+
+	@Test
+	public void samePortReplacementFailureRestoresPreviousCredentials() throws Exception {
+		verifyRollback(false);
+	}
+
+	@Test
+	public void interruptedReplacementRestoresCredentialsAndInterruptStatus() throws Exception {
+		verifyRollback(true);
+	}
+
+	private void verifyRollback(boolean interrupt) throws Exception {
+		Key token = KeyGenerator.getInstance("HmacSHA256").generateKey();
+		LinkedBlockingQueue<Vote> accepted = new LinkedBlockingQueue<>();
+		VoteReceiver.Settings settings = new VoteReceiver.Settings("127.0.0.1", 0, "test", false, true,
+				null, Map.of("example.test", token), Set.of(), null, Map.of());
+		VoteReceiver original = VoteReceiver.bind(settings, Logger.getAnonymousLogger(), accepted::add);
+		AtomicReference<VoteReceiver> restored = new AtomicReference<>();
+		int port = original.getServer().getLocalPort();
+		try {
+			original.start();
+			VoteReceiver.Settings previous = new VoteReceiver.Settings("127.0.0.1", port, "test", false, true,
+					null, Map.of("example.test", token), Set.of(), null, Map.of());
+			Exception failure = assertThrows(Exception.class, () -> ReceiverReload.replace(original, "127.0.0.1",
+					port, () -> {
+						if (!interrupt) {
+							throw new java.net.BindException("simulated failure");
+						}
+						VoteReceiver next = VoteReceiver.bind(previous, Logger.getAnonymousLogger(), accepted::add);
+						Thread.currentThread().interrupt();
+						return next;
+					}, () -> VoteReceiver.bind(previous, Logger.getAnonymousLogger(), accepted::add), restored::set, this, () -> original));
+			assertEquals(interrupt, Thread.interrupted());
+			assertEquals(interrupt ? IllegalStateException.class : java.net.BindException.class, failure.getClass());
+			assertTrue(original.getServer().isClosed());
+			assertNotNull(restored.get());
+			assertVoteAccepted(port, token);
+			assertNotNull(accepted.poll(5, TimeUnit.SECONDS));
+			assertNull(accepted.poll());
+		} finally {
+			Thread.interrupted();
+			original.shutdown();
+			if (restored.get() != null) {
+				restored.get().shutdown();
+			}
+		}
+	}
 
 	@Test
 	public void boundReceiverDeliversOneAuthenticatedVoteAndReleasesListener() throws Exception {

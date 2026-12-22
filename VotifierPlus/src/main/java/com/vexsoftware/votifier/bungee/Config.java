@@ -36,12 +36,16 @@ public class Config {
 			}
 		}
 		try {
-			data = ConfigurationProvider.getProvider(YamlConfiguration.class)
-					.load(new File(bungee.getDataFolder(), "bungeeconfig.yml"));
+			loadExisting();
 			VoteProtocolPolicy.setDisableV1(getDisableV1());
 		} catch (IOException e) {
 			e.printStackTrace();
 		}
+	}
+
+	void loadExisting() throws IOException {
+		data = ConfigurationProvider.getProvider(YamlConfiguration.class)
+				.load(new File(bungee.getDataFolder(), "bungeeconfig.yml"));
 	}
 
 	public void save() {

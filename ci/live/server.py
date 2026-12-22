@@ -129,7 +129,7 @@ class Server:
                 text += (f"  {name}:\n    Enabled: {str(enabled).lower()}\n    Host: '{server.host}'\n"
                          f"    Port: {server.port}\n    Key: '{key}'\n    Token: '{token}'\n")
                 if name in self.retry_limits:
-                    text += (f"    ForwardingRetry:\n      MaxRetries: {self.retry_limits[name]}\n"
+                    text += (f"    ForwardingRetry:\n      RetryIntervalSeconds: 2\n      MaxRetries: {self.retry_limits[name]}\n"
                              "      RequirePreviousSuccessBeforeRetry: false\n")
         text += "\ntokens:\n"
         for name, secret in {"default": self.token, **self.sites}.items():

@@ -26,9 +26,13 @@ public class Config extends YMLFile {
 	}
 
 	public void loadValues() {
+		readValues();
+		VoteProtocolPolicy.setDisableV1(disableV1);
+	}
+
+	public void readValues() {
 		new AnnotationHandler().load(getData(), this);
 		debug = DebugLevel.getDebug(debugLevelStr);
-		VoteProtocolPolicy.setDisableV1(disableV1);
 	}
 
 	@Override

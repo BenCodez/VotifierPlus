@@ -95,8 +95,9 @@ public class CommandLoader {
 
 					@Override
 					public void execute(CommandSender sender, String[] args) {
-						plugin.reload();
-						sendMessage(sender, "&cVotifierPlus " + plugin.getDescription().getVersion() + " reloaded");
+						sendMessage(sender, plugin.tryReload()
+								? "&cVotifierPlus " + plugin.getDescription().getVersion() + " reloaded"
+								: "&cFailed to reload VotifierPlus");
 					}
 
 					@Override

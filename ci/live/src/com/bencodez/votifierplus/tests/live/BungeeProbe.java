@@ -39,7 +39,7 @@ public final class BungeeProbe extends Plugin implements Listener {
 			return;
 		}
 		Receipt.record(event.getVote(), plugin.getNetworkHealthSnapshot());
-		if ("QueuedBefore".equals(name) || "QueuedAfter".equals(name)) {
+		if (name.startsWith("Queued")) {
 			getProxy().getScheduler().runAsync(this, () -> observeRetry(receiver, name));
 		}
 	}

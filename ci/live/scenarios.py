@@ -29,9 +29,13 @@ def client_permissions(server):
     shutil.copy(Path(__file__).with_name("permissions.cjs"), client)
     subprocess.run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund",
                     "mineflayer@4.39.1"], cwd=client, check=True, timeout=150)
-    subprocess.run(["node", "permissions.cjs"], cwd=client, check=True, timeout=100)
+    public = server.public.read_bytes()
+    subprocess.run(["node", "permissions.cjs"], cwd=client, check=True, timeout=180)
+    if public != server.public.read_bytes():
+        raise AssertionError("A player changed the RSA key")
     server.record("ClientSite AllowedCI Address TestVote")
     server.verify()
+    server.vote("AfterCommands")
     print("Verified denied and permitted player commands", flush=True)
 
 

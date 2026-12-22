@@ -15,8 +15,15 @@ public final class BukkitProbe extends JavaPlugin implements Listener {
 
 	@EventHandler
 	public void onJoin(PlayerJoinEvent event) {
-		if ("AllowedCI".equals(event.getPlayer().getName()) && !event.getPlayer().isOp()) {
-			event.getPlayer().addAttachment(this, "VotifierPlus.Test", true);
+		String permission = switch (event.getPlayer().getName()) {
+		case "AllowedCI" -> "Test";
+		case "HelpCI" -> "Help";
+		case "ReloadCI" -> "Reload";
+		case "KeysCI" -> "GenerateKeys";
+		default -> null;
+		};
+		if (permission != null && !event.getPlayer().isOp()) {
+			event.getPlayer().addAttachment(this, "VotifierPlus." + permission, true);
 		}
 	}
 

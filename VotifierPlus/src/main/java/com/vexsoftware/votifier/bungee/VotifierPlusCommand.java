@@ -27,8 +27,8 @@ public class VotifierPlusCommand extends Command {
 		if (sender.hasPermission("votifierplus.admin")) {
 			if (args.length > 0) {
 				if (args[0].equalsIgnoreCase("reload")) {
-					bungee.reload();
-					sender.sendMessage(new TextComponent("Reloading VotifierPlus"));
+					sender.sendMessage(new TextComponent(bungee.tryReload()
+							? "Reloading VotifierPlus" : "Failed to reload VotifierPlus"));
 				}
 				if (args[0].equalsIgnoreCase("GenerateKeys")) {
 					File rsaDirectory = new File(bungee.getDataFolder() + File.separator + "rsa");
