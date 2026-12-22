@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import time
+from threading import Event
 
 from prepare import prepare
 from server import Server, wait
@@ -37,32 +38,77 @@ def burst(server):
     print("Verified 32 concurrent events across four sites", flush=True)
 
 
+def command_burst(server):
+    # Submit the asynchronous Bukkit commands together, without waiting for
+    # individual replies. Require every command to complete before probing.
+    offset = server.log.stat().st_size
+    count = 6
+    server.process.stdin.write((server.command + " reload\n") * count)
+    server.process.stdin.flush()
+
+    def completed():
+        with server.log.open("rb") as stream:
+            stream.seek(offset)
+            output = stream.read().lower()
+        if b"failed to reload votifierplus" in output:
+            raise AssertionError("Concurrent reload failed")
+        return output.count(b" reloaded") >= count
+
+    wait(server.process, completed, "six reload results", 35)
+    server.vote("AfterBurst", server.token)
+    print("Verified one listener after batched reload commands", flush=True)
+
+
 def reloads(server):
     # A receiver can close a pending connection while being retired. Every OK
     # response must correspond to exactly one event, even across that boundary.
-    def traffic():
+    old = server.sites["Alpha"]
+    server.vote("BeforeSwitch", old, site="Alpha")
+    replacement = secrets.token_hex(24)
+    switched = Event()
+
+    def traffic(site):
         accepted, uncertain = [], []
         for i in range(40):
+            if switched.is_set():
+                key = replacement if site == "Alpha" else server.token
+                accepted.append(server.submit(f"During{site}{i}", key, site=site))
+                time.sleep(.05)
+                continue
             attempted = []
             try:
-                accepted.append(server.submit(f"During{i}", server.token, attempted=attempted))
+                key = old if site == "Alpha" else server.token
+                accepted.append(server.submit(f"During{site}{i}", key, site=site, attempted=attempted))
             except (EOFError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
                 uncertain.extend(attempted)
             time.sleep(.05)
+        if not switched.wait(40):
+            raise AssertionError("Reload never completed")
+        key = replacement if site == "Alpha" else server.token
+        accepted.append(server.submit(f"During{site}End", key, site=site))
         return accepted, uncertain
 
-    with ThreadPoolExecutor(1) as pool:
-        result = pool.submit(traffic)
-        wait(server.process, lambda: len(server.receipts()) > len(server.expected), "load started")
-        if result.done():
+    with ThreadPoolExecutor(2) as pool:
+        sites = ("LiveCI", "Alpha")
+        results = [pool.submit(traffic, site) for site in sites]
+        wait(server.process, lambda: all(any(f" During{site}" in line for line in server.receipts())
+                                         for site in sites), "both vote streams started")
+        if any(result.done() for result in results):
             raise AssertionError("Load finished before reload")
+        # Switch senders once the console confirms the new key. An old-key
+        # packet in flight can be rejected during that transition.
+        server.sites["Alpha"] = replacement
         server.reload()
-        accepted, uncertain = result.result()
-        for fields in uncertain:
-            server.record(fields, uncertain=True)
-        for fields in accepted:
-            server.record(fields)
+        switched.set()
+        for result in results:
+            accepted, uncertain = result.result()
+            for fields in uncertain:
+                server.record(fields, uncertain=True)
+            for fields in accepted:
+                server.record(fields)
     server.verify()
+    server.submit("ExpiredAlpha", old, site="Alpha", reject=True)
+    server.vote("AfterSwitch", replacement, site="Alpha")
     server.reload()
     server.vote("Warm", server.token)
     for i in range(10):
@@ -129,6 +175,8 @@ def exercise(server):
         server.submit("InvalidToken", secrets.token_hex(24), reject=True)
         server.vote("ValidAfter", server.token)
         listener_recovery(server)
+        if server.platform == "paper":
+            command_burst(server)
         burst(server)
         if server.platform == "folia":
             sustained(server)

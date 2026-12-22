@@ -6,6 +6,7 @@ import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import com.vexsoftware.votifier.model.VotifierEvent;
+import com.vexsoftware.votifier.net.VoteReceiver;
 
 public final class BukkitProbe extends JavaPlugin implements Listener {
 	@Override
@@ -36,6 +37,14 @@ public final class BukkitProbe extends JavaPlugin implements Listener {
 				}
 			} catch (ReflectiveOperationException error) {
 				throw new IllegalStateException(error);
+			}
+		}
+		if ("AfterBurst".equals(event.getVote().getUsername())) {
+			long listeners = Thread.getAllStackTraces().keySet().stream()
+					.filter(thread -> thread instanceof VoteReceiver receiver && receiver.getServer() != null
+							&& !receiver.getServer().isClosed()).count();
+			if (listeners != 1) {
+				throw new IllegalStateException("Expected one vote listener, found " + listeners);
 			}
 		}
 		Receipt.record(event.getVote(), com.vexsoftware.votifier.VotifierPlus.getInstance().getNetworkHealthSnapshot());

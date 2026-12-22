@@ -122,6 +122,28 @@ def paper(server):
             server.verify()
 
 
+def failed_forwarding_reload(proxy, alpha, beta):
+    # Propose disabling both targets with an occupied listener port. Keep
+    # proxy.targets unchanged so the receipt check requires both old names.
+    original = proxy.config.read_text()
+    try:
+        with socket.create_server((proxy.host, 0)) as occupied:
+            header, targets = original.split("\nForwarding:\n", 1)
+            if targets.count("    Enabled: true") != 2:
+                raise AssertionError("Expected two active forwarding targets")
+            header = header.replace(f"port: {proxy.port}", f"port: {occupied.getsockname()[1]}")
+            proxy.config.write_text(header + "\nForwarding:\n" +
+                                    targets.replace("    Enabled: true", "    Enabled: false"))
+            proxy.console(proxy.command + " reload", "Failed to reload VotifierPlus")
+            fields = proxy.vote("KeptTargets", proxy.token)
+            for destination in (alpha, beta):
+                destination.record(fields)
+                destination.verify()
+    finally:
+        proxy.config.write_text(original)
+    print("Verified both forwarding routes survived failed reload", flush=True)
+
+
 def proxies(proxy):
     alpha = backend(proxy, "alpha", 0)
     beta = backend(proxy, "beta", 1)
@@ -138,6 +160,7 @@ def proxies(proxy):
                     server.record(fields)
                     server.verify()
                 print("Verified RSA and signed forwarding to two Paper servers", flush=True)
+                failed_forwarding_reload(proxy, alpha, beta)
                 if proxy.platform == "velocity":
                     proxy.targets["beta"] = (beta, 2, False)
                     proxy.reload()

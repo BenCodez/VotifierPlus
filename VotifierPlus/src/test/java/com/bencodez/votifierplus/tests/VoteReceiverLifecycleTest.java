@@ -34,6 +34,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.crypto.KeyGenerator;
 
@@ -400,6 +401,22 @@ public class VoteReceiverLifecycleTest {
 
 	@Test
 	public void reloadRestoresVotesAfterPendingResolverExits() throws Exception {
+		verifyPendingRecovery(PendingAction.RESTORE);
+	}
+
+	@Test
+	public void disableCancelsPendingRecovery() throws Exception {
+		verifyPendingRecovery(PendingAction.DISABLE);
+	}
+
+	@Test
+	public void laterReloadSupersedesPendingRecovery() throws Exception {
+		verifyPendingRecovery(PendingAction.REPLACE);
+	}
+
+	private enum PendingAction { RESTORE, DISABLE, REPLACE }
+
+	private void verifyPendingRecovery(PendingAction action) throws Exception {
 		receiver = new CapturingVoteReceiver();
 		receiver.signingKey = KeyGenerator.getInstance("HmacSHA256").generateKey();
 		receiver.servers = Set.of("test");
@@ -410,7 +427,9 @@ public class VoteReceiverLifecycleTest {
 		var resolverThread = new LinkedBlockingQueue<Thread>();
 		var release = new CountDownLatch(1);
 		installPendingResolver(resolverThread, release);
-		var active = new java.util.concurrent.atomic.AtomicReference<VoteReceiver>(receiver);
+		var active = new AtomicReference<VoteReceiver>(receiver);
+		var recovery = new AtomicReference<Thread>();
+		var attempts = new AtomicInteger();
 		var accepted = new LinkedBlockingQueue<Vote>();
 		var settings = new VoteReceiver.Settings("127.0.0.1", port, "test", false, true,
 				null, Map.of("example.test", receiver.signingKey), Set.of(), null, Map.of());
@@ -418,23 +437,56 @@ public class VoteReceiverLifecycleTest {
 			VoteReceiverBindingTest.assertVoteAccepted(port, receiver.signingKey);
 			assertNotNull(resolverThread.poll(2, TimeUnit.SECONDS));
 			synchronized (active) {
-				assertThrows(IllegalStateException.class, () -> ReceiverReload.replace(receiver, "127.0.0.1",
-						port, () -> { throw new AssertionError("premature bind"); },
-						() -> VoteReceiver.bind(settings, java.util.logging.Logger.getAnonymousLogger(), accepted::add),
-						active::set, active, active::get));
+				IllegalStateException timeout = assertThrows(IllegalStateException.class, () ->
+						ReceiverReload.replace(receiver, "127.0.0.1", port,
+								() -> { throw new AssertionError("premature bind"); },
+								() -> {
+									attempts.incrementAndGet();
+									return VoteReceiver.bind(settings, java.util.logging.Logger.getAnonymousLogger(), accepted::add);
+								}, active::set, active, () -> {
+									recovery.set(Thread.currentThread());
+									return active.get();
+								}));
+				assertEquals("Receiver retirement incomplete", timeout.getMessage());
 			}
 			assertTrue(receiver.getServer().isClosed());
 			assertFalse(receiver.isRetired());
 			assertEquals(receiver, active.get());
-			release.countDown();
-			waitUntil(() -> active.get() != receiver);
+			waitUntil(() -> recovery.get() != null);
+			synchronized (active) {
+				if (action == PendingAction.DISABLE) {
+					active.set(null);
+					receiver.shutdown();
+				}
+				release.countDown();
+				waitUntil(receiver::isRetired);
+				if (action == PendingAction.REPLACE) {
+					// Win the platform lock before the pending rollback can publish.
+					active.set(ReceiverReload.replace(receiver, "127.0.0.1", port,
+							() -> VoteReceiver.bind(settings, java.util.logging.Logger.getAnonymousLogger(), accepted::add),
+							() -> { throw new AssertionError("unexpected rollback"); }, active::set, active, active::get));
+				}
+			}
+			recovery.get().join(3000);
+			assertFalse(recovery.get().isAlive());
+			assertEquals(action == PendingAction.RESTORE ? 1 : 0, attempts.get());
+			if (action == PendingAction.DISABLE) {
+				try (ServerSocket probe = new ServerSocket()) {
+					probe.bind(new InetSocketAddress("127.0.0.1", port));
+				}
+				return;
+			}
+			assertTrue(active.get() != receiver);
 			assertTrue(receiver.isRetired());
 			VoteReceiverBindingTest.assertVoteAccepted(port, receiver.signingKey);
 			assertNotNull(accepted.poll(2, TimeUnit.SECONDS));
 		} finally {
 			release.countDown();
 			synchronized (active) {
-				active.getAndSet(null).shutdown();
+				VoteReceiver current = active.getAndSet(null);
+				if (current != null) {
+					current.shutdown();
+				}
 			}
 		}
 	}
