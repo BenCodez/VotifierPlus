@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -58,7 +59,11 @@ class ReceiverReloadTest {
 	}
 
 	private VoteReceiver bind(String host) throws Exception {
-		var settings = new VoteReceiver.Settings(host, port, "test", true, true,
+		return bind(host, port);
+	}
+
+	private VoteReceiver bind(String host, int listenPort) throws Exception {
+		var settings = new VoteReceiver.Settings(host, listenPort, "test", true, true,
 				null, Map.of("example.test", key), Set.of(), null, Map.of());
 		return VoteReceiver.bind(settings, Logger.getAnonymousLogger(), events::add);
 	}
@@ -71,6 +76,27 @@ class ReceiverReloadTest {
 	private synchronized void replace(String host, Callable<VoteReceiver> candidate) throws Exception {
 		active = ReceiverReload.replace(active, host, port, candidate, () -> bind(LOCAL),
 				previous -> active = previous, this, () -> active);
+	}
+
+	@Test
+	void failedDifferentPortBindKeepsOriginalReceiverServingVotes() throws Exception {
+		VoteReceiver original = active;
+		try (ServerSocket owner = new ServerSocket()) {
+			owner.bind(new InetSocketAddress(LOCAL, 0));
+			int candidatePort = owner.getLocalPort();
+			assertNotEquals(port, candidatePort);
+			Exception failure = assertThrows(Exception.class, () ->
+					ReceiverReload.replace(original, LOCAL, candidatePort, () -> {
+						// A disjoint bind must be attempted before retiring the original.
+						checkVote();
+						return bind(LOCAL, candidatePort);
+					}, () -> { throw new AssertionError("unexpected rollback"); },
+					previous -> active = previous, this, () -> active));
+			assertInstanceOf(BindException.class, failure.getCause());
+			assertSame(original, active);
+			assertFalse(original.getServer().isClosed());
+			checkVote();
+		}
 	}
 
 	@Test
