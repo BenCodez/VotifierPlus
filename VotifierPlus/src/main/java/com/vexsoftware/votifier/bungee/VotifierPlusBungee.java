@@ -143,7 +143,7 @@ public class VotifierPlusBungee extends Plugin {
 			}
 			VoteReceiver next = ReceiverReload.replace(voteReceiver, candidate.getHost(), candidate.getPort(),
 					() -> bindReceiver(candidate, candidateTokens), () -> bindReceiver(config, tokens),
-					previous -> voteReceiver = previous);
+					previous -> voteReceiver = previous, this, () -> stopped ? null : voteReceiver);
 			config = candidate;
 			tokens = candidateTokens;
 			VoteProtocolPolicy.setDisableV1(candidate.getDisableV1());

@@ -561,7 +561,7 @@ public class VotifierPlus extends JavaPlugin {
 			}
 			VoteReceiver next = ReceiverReload.replace(voteReceiver, candidate.getHost(), candidate.getPort(),
 					() -> bindReceiver(candidate, candidateTokens), () -> bindReceiver(configFile, tokens),
-					previous -> voteReceiver = previous);
+					previous -> voteReceiver = previous, this, () -> stopped ? null : voteReceiver);
 			configFile = candidate;
 			tokens = candidateTokens;
 			VoteProtocolPolicy.setDisableV1(candidate.isDisableV1());

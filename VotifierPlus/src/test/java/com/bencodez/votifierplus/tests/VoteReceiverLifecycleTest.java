@@ -44,6 +44,7 @@ import com.vexsoftware.votifier.ForwardServer;
 import com.vexsoftware.votifier.model.Vote;
 import com.vexsoftware.votifier.net.ThrottleConfig;
 import com.vexsoftware.votifier.net.VoteReceiver;
+import com.vexsoftware.votifier.net.ReceiverReload;
 import com.vexsoftware.votifier.net.VoteForwarder;
 
 /** Regression tests for receiver thread lifecycle logging. */
@@ -398,6 +399,72 @@ public class VoteReceiverLifecycleTest {
 	}
 
 	@Test
+	public void reloadRestoresVotesAfterPendingResolverExits() throws Exception {
+		receiver = new CapturingVoteReceiver();
+		receiver.signingKey = KeyGenerator.getInstance("HmacSHA256").generateKey();
+		receiver.servers = Set.of("test");
+		receiver.target = new ForwardServer(true, "example.test", 1234, "", null);
+		receiver.start();
+		waitForAccept();
+		int port = receiver.getServer().getLocalPort();
+		var resolverThread = new LinkedBlockingQueue<Thread>();
+		var release = new CountDownLatch(1);
+		installPendingResolver(resolverThread, release);
+		var active = new java.util.concurrent.atomic.AtomicReference<VoteReceiver>(receiver);
+		var accepted = new LinkedBlockingQueue<Vote>();
+		var settings = new VoteReceiver.Settings("127.0.0.1", port, "test", false, true,
+				null, Map.of("example.test", receiver.signingKey), Set.of(), null, Map.of());
+		try {
+			VoteReceiverBindingTest.assertVoteAccepted(port, receiver.signingKey);
+			assertNotNull(resolverThread.poll(2, TimeUnit.SECONDS));
+			synchronized (active) {
+				assertThrows(IllegalStateException.class, () -> ReceiverReload.replace(receiver, "127.0.0.1",
+						port, () -> { throw new AssertionError("premature bind"); },
+						() -> VoteReceiver.bind(settings, java.util.logging.Logger.getAnonymousLogger(), accepted::add),
+						active::set, active, active::get));
+			}
+			assertTrue(receiver.getServer().isClosed());
+			assertFalse(receiver.isRetired());
+			assertEquals(receiver, active.get());
+			release.countDown();
+			waitUntil(() -> active.get() != receiver);
+			assertTrue(receiver.isRetired());
+			VoteReceiverBindingTest.assertVoteAccepted(port, receiver.signingKey);
+			assertNotNull(accepted.poll(2, TimeUnit.SECONDS));
+		} finally {
+			release.countDown();
+			synchronized (active) {
+				active.getAndSet(null).shutdown();
+			}
+		}
+	}
+
+	private void installPendingResolver(LinkedBlockingQueue<Thread> resolverThread, CountDownLatch release)
+			throws Exception {
+		BiFunction<String, Integer, InetSocketAddress> resolve = (host, port) -> {
+			resolverThread.add(Thread.currentThread());
+			while (release.getCount() != 0) {
+				try {
+					if (!release.await(12, TimeUnit.SECONDS)) {
+						break;
+					}
+				} catch (InterruptedException ignored) {
+					// Model a resolver that keeps running after cancellation.
+				}
+			}
+			return new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
+		};
+		var constructor = VoteForwarder.class.getDeclaredConstructor(VoteReceiver.class, int.class, BiFunction.class);
+		constructor.setAccessible(true);
+		var forwarderField = VoteReceiver.class.getDeclaredField("voteForwarder");
+		forwarderField.setAccessible(true);
+		var stopForwarder = VoteForwarder.class.getDeclaredMethod("stop");
+		stopForwarder.setAccessible(true);
+		stopForwarder.invoke(receiver.getVoteForwarder());
+		forwarderField.set(receiver, constructor.newInstance(receiver, 1, resolve));
+	}
+
+	@Test
 	public void receiverRetainsStuckResolverAfterNormalAndForcedForwardingDrain() throws Exception {
 		for (boolean force : new boolean[] {false, true}) {
 			receiver = new CapturingVoteReceiver();
@@ -408,27 +475,7 @@ public class VoteReceiverLifecycleTest {
 			waitForAccept();
 			var resolverThread = new LinkedBlockingQueue<Thread>();
 			var release = new CountDownLatch(1);
-			BiFunction<String, Integer, InetSocketAddress> resolve = (host, port) -> {
-				resolverThread.add(Thread.currentThread());
-				while (release.getCount() != 0) {
-					try {
-						if (!release.await(12, TimeUnit.SECONDS)) {
-							break;
-						}
-					} catch (InterruptedException ignored) {
-						// Model a resolver that keeps running after cancellation.
-					}
-				}
-				return new InetSocketAddress(InetAddress.getLoopbackAddress(), port);
-			};
-			var constructor = VoteForwarder.class.getDeclaredConstructor(VoteReceiver.class, int.class, BiFunction.class);
-			constructor.setAccessible(true);
-			var forwarderField = VoteReceiver.class.getDeclaredField("voteForwarder");
-			forwarderField.setAccessible(true);
-			var stopForwarder = VoteForwarder.class.getDeclaredMethod("stop");
-			stopForwarder.setAccessible(true);
-			stopForwarder.invoke(receiver.getVoteForwarder());
-			forwarderField.set(receiver, constructor.newInstance(receiver, 1, resolve));
+			installPendingResolver(resolverThread, release);
 			Thread worker = null;
 			try {
 				VoteReceiverBindingTest.assertVoteAccepted(receiver.getServer().getLocalPort(), receiver.signingKey);

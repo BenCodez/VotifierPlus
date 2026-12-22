@@ -5,6 +5,7 @@ import java.net.ServerSocket;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Switches platform listeners without starting a second accept loop during retirement. */
 public final class ReceiverReload {
@@ -14,7 +15,8 @@ public final class ReceiverReload {
 	/** A different endpoint can be reserved while the old receiver is still serving votes.
 	 * An overlapping bind must retire first, so keep a factory for the last working settings. */
 	public static VoteReceiver replace(VoteReceiver current, String host, int port, Callable<VoteReceiver> bind,
-			Callable<VoteReceiver> rollback, Consumer<VoteReceiver> restore) throws Exception {
+			Callable<VoteReceiver> rollback, Consumer<VoteReceiver> restore,
+			Object lifecycleLock, Supplier<VoteReceiver> active) throws Exception {
 		if (port < 1 || port > 65535) {
 			throw new IllegalArgumentException("Invalid listener port");
 		}
@@ -27,14 +29,14 @@ public final class ReceiverReload {
 		boolean overlap = live && socket.getLocalPort() == port && (address.equals(socket.getInetAddress())
 				|| address.isAnyLocalAddress() || socket.getInetAddress().isAnyLocalAddress());
 		VoteReceiver next = null;
-		boolean retired = false;
+		boolean retiring = false;
 		try {
 			if (!overlap) {
 				next = bind.call();
 			}
 			if (current != null) {
+				retiring = true;
 				retire(current);
-				retired = true;
 			}
 			if (next == null) {
 				next = bind.call();
@@ -48,14 +50,11 @@ public final class ReceiverReload {
 				if (next != null) {
 					retire(next);
 				}
-				if (retired && live) {
-					VoteReceiver previous = rollback.call();
-					try {
-						previous.startAndAwaitReady();
-						restore.accept(previous);
-					} catch (RuntimeException restoreFailure) {
-						previous.shutdown();
-						throw restoreFailure;
+				if (retiring && live && socket.isClosed()) {
+					if (current.isRetired()) {
+						restorePrevious(rollback, restore);
+					} else {
+						restoreAfterRetirement(current, rollback, restore, lifecycleLock, active);
 					}
 				}
 			} catch (Exception cleanupFailure) {
@@ -68,6 +67,49 @@ public final class ReceiverReload {
 			}
 			throw failure;
 		}
+	}
+
+	private static void restorePrevious(Callable<VoteReceiver> rollback, Consumer<VoteReceiver> restore) throws Exception {
+		VoteReceiver previous = rollback.call();
+		try {
+			previous.startAndAwaitReady();
+			restore.accept(previous);
+		} catch (RuntimeException failure) {
+			previous.shutdown();
+			throw failure;
+		}
+	}
+
+	// Only the reload that closed a live listener can schedule recovery. A later
+	// successful reload or disable invalidates it under the same platform lock.
+	private static void restoreAfterRetirement(VoteReceiver current, Callable<VoteReceiver> rollback,
+			Consumer<VoteReceiver> restore, Object lifecycleLock, Supplier<VoteReceiver> active) {
+		Thread recovery = new Thread(() -> {
+			try {
+				while (true) {
+					synchronized (lifecycleLock) {
+						if (active.get() != current) {
+							return;
+						}
+						if (current.retirementFailed()) {
+							current.logWarning("Cannot restore vote listener after failed socket cleanup");
+							return;
+						}
+						if (current.isRetired()) {
+							restorePrevious(rollback, restore);
+							return;
+						}
+					}
+					Thread.sleep(100);
+				}
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+			} catch (Exception failure) {
+				current.logWarning("Delayed vote listener recovery failed (" + failure.getClass().getSimpleName() + ")");
+			}
+		}, "Votifier-ReloadRecovery");
+		recovery.setDaemon(true);
+		recovery.start();
 	}
 
 	private static void retire(VoteReceiver receiver) {

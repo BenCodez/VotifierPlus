@@ -236,6 +236,11 @@ public abstract class VoteReceiver extends Thread {
 		}
 	}
 
+	// A failed socket close is latched and cannot be fixed by waiting for workers.
+	final boolean retirementFailed() {
+		return connectionCloseFailed || (retirementComplete.getCount() == 0 && !retirementCleanupComplete);
+	}
+
 	/**
 	 * Returns whether shutdown cleanup completed and all receiver-owned work has
 	 * terminated. Platform scheduler work is outside this receiver's ownership.

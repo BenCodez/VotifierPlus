@@ -67,7 +67,7 @@ public class VoteReceiverBindingTest {
 						VoteReceiver next = VoteReceiver.bind(previous, Logger.getAnonymousLogger(), accepted::add);
 						Thread.currentThread().interrupt();
 						return next;
-					}, () -> VoteReceiver.bind(previous, Logger.getAnonymousLogger(), accepted::add), restored::set));
+					}, () -> VoteReceiver.bind(previous, Logger.getAnonymousLogger(), accepted::add), restored::set, this, () -> original));
 			assertEquals(interrupt, Thread.interrupted());
 			assertEquals(interrupt ? IllegalStateException.class : java.net.BindException.class, failure.getClass());
 			assertTrue(original.getServer().isClosed());
