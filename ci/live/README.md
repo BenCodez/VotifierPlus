@@ -71,3 +71,10 @@ RSA key, rotate one named token independently and verify strict delivery
 after invalid ports, port conflicts and missing, empty or malformed files.
 BungeeCord also queues votes before reload and destination removal, counts
 failed TCP attempts until retry exhaustion and verifies fresh delivery.
+
+Paper submits six reload commands together and checks for one open receiver
+and one event after the batch. Velocity rotates Alpha during signed traffic.
+Every acknowledged vote must produce exactly one event. A packet sent
+before a lost reply may produce zero or one. Both proxies attempt to disable
+two routes on a busy port, then verify the original destinations in diagnostics
+and the actual deliveries on both Paper servers.
